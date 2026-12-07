@@ -1,188 +1,173 @@
-import streamlit as st
-import os
-import requests
-from bs4 import BeautifulSoup
-from langchain.text_splitter import CharacterTextSplitter
-from langchain_community.embeddings import OllamaEmbeddings
-from langchain_community.chat_models import ChatOllama
-from langchain_community.vectorstores import FAISS
-from langchain.chains import RetrievalQA
-from langchain.prompts import PromptTemplate
-from langchain.memory import ConversationBufferMemory
-from langchain_community.document_loaders import BSHTMLLoader
-import tempfile
-import time
+"""Website RAG Query System — fetch, clean, chunk, and query web pages."""
+from __future__ import annotations
 
-# Configuration settings
+import html as html_lib
+import ipaddress
+import re
+from typing import Iterable
+from urllib.parse import urlparse, urlunparse
+
 CONFIG = {
-    'CHUNK_SIZE': 300,
-    'CHUNK_OVERLAP': 50,
-    'MODEL_NAME': "deepseek-r1:latest",
-    'TEMPERATURE': 0.4,
-    'USER_AGENT': (
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-    )
+    "CHUNK_SIZE": 300, "CHUNK_OVERLAP": 50, "MODEL_NAME": "deepseek-r1:latest",
+    "TEMPERATURE": 0.4, "REQUEST_TIMEOUT": 15, "TOP_K": 3,
+    "USER_AGENT": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/91.0.4472.124 Safari/537.36",
 }
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_HTML_STRIP_RE = re.compile(
+    r"<(script|style|noscript|template)\b[^>]*>.*?(?:</\1\s*>|$)|<!--.*?-->|<[^>]+>", re.I | re.S
+)
+_CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+PROMPT_TEMPLATE = (
+    "Context: {context}\n\nQuestion: {question}\n\n"
+    "Answer concisely using only the provided context. If the context lacks relevant "
+    'information, respond with: "I don\'t have enough information to answer that question."\n\n'
+    'For general knowledge questions (e.g., "What is an electric vehicle?"), provide a direct answer.'
+)
 
-def initialize_session_state():
-    """Initialize Streamlit session state variables."""
-    defaults = {
-        'qa': None,
-        'vectorstore': None,
-        'chat_history': []
-    }
-    for key, value in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = value
 
-def fetch_website_content(url):
-    """Fetch and process website content into text chunks."""
+def validate_url(url: str) -> str:
+    """Validate and normalize an HTTP(S) URL, rejecting non-public/SSRF targets."""
+    if not isinstance(url, str):
+        raise ValueError("URL must be a string")
+    cleaned = url.strip()
+    if not cleaned or _CTRL_OR_WS_RE.search(cleaned):
+        raise ValueError("URL must be non-empty and contain no whitespace or control characters")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith((".localhost", ".local")):
+        raise ValueError(f"Disallowed or missing host: {host!r}")
     try:
-        with st.spinner('Fetching website content...'):
-            response = requests.get(url, headers={'User-Agent': CONFIG['USER_AGENT']})
-            response.raise_for_status()
+        if not ipaddress.ip_address(host).is_global:
+            raise ValueError(f"Non-public IP address is not allowed: {host!r}")
+    except ValueError as exc:
+        if "Non-public" in str(exc):
+            raise
+    netloc = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    if parsed.username is not None:
+        auth = parsed.username if parsed.password is None else f"{parsed.username}:{parsed.password}"
+        netloc = f"{auth}@{netloc}"
+    return urlunparse((scheme, netloc, parsed.path, parsed.params, parsed.query, ""))
 
-            # Save HTML to temporary file
-            with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.html', encoding='utf-8') as temp_file:
-                temp_file.write(response.text)
-                temp_file_path = temp_file.name
 
-            # Load HTML content
-            try:
-                loader = BSHTMLLoader(temp_file_path)
-                documents = loader.load()
-            except ImportError:
-                st.warning("Falling back to html.parser due to missing lxml.")
-                loader = BSHTMLLoader(temp_file_path, bs_kwargs={'features': 'html.parser'})
-                documents = loader.load()
-            finally:
-                os.unlink(temp_file_path)
+def extract_text_from_html(html: str) -> str:
+    """Extract normalized plain text from raw HTML in memory (no temp files)."""
+    if not html:
+        return ""
+    stripped = _HTML_STRIP_RE.sub(" ", html)
+    if "&" in stripped:
+        stripped = html_lib.unescape(stripped)
+    return " ".join(stripped.split())
 
-            # Split text into chunks
-            text_splitter = CharacterTextSplitter(
-                chunk_size=CONFIG['CHUNK_SIZE'],
-                chunk_overlap=CONFIG['CHUNK_OVERLAP']
-            )
-            return text_splitter.split_documents(documents)
 
-    except requests.RequestException as e:
-        st.error(f"Failed to fetch website: {str(e)}")
+def chunk_text(text: str, chunk_size: int = 300, chunk_overlap: int = 50) -> list[str]:
+    """Split text into bounded overlapping chunks with guaranteed termination."""
+    if chunk_size <= 0 or not (0 <= chunk_overlap < chunk_size):
+        raise ValueError("Require chunk_size > 0 and 0 <= chunk_overlap < chunk_size")
+    s = text.strip()
+    n = len(s)
+    if n <= chunk_size:
+        return [s] if n else []
+    chunks: list[str] = []
+    start = 0
+    while start < n:
+        end = min(n, start + chunk_size)
+        if end < n:
+            snap = s.rfind(" ", start + chunk_overlap + 1, end + 1)
+            if snap > start + chunk_overlap:
+                end = snap
+        if chunk := s[start:end].strip():
+            chunks.append(chunk)
+        if end >= n:
+            break
+        start = end - chunk_overlap
+    return chunks
+
+
+def clamp_top_k(k: int, total_docs: int) -> int:
+    """Clamp retrieval count k to [0, total_docs]."""
+    if total_docs < 0:
+        raise ValueError("total_docs must be non-negative")
+    return max(0, min(k, total_docs))
+
+
+def assemble_context(chunks: Iterable[str], max_chars: int | None = None, separator: str = "\n\n") -> str:
+    """Deduplicate non-empty chunks in order and join within an optional char budget."""
+    if max_chars is not None and max_chars < 0:
+        raise ValueError("max_chars must be non-negative")
+    seen: set[str] = set()
+    unique = [c for raw in chunks if (c := raw.strip()) and not (c in seen or seen.add(c))]
+    joined = separator.join(unique)
+    return joined[:max_chars] if max_chars is not None else joined
+
+
+def initialize_session_state() -> None:
+    import streamlit as st
+    for key, val in (("qa", None), ("vectorstore", None), ("chat_history", [])):
+        st.session_state.setdefault(key, val)
+
+
+def fetch_website_content(url: str):
+    import requests, streamlit as st
+    from langchain_core.documents import Document
+    try:
+        safe_url = validate_url(url)
+        with st.spinner("Fetching website content..."):
+            resp = requests.get(safe_url, headers={"User-Agent": CONFIG["USER_AGENT"]}, timeout=CONFIG["REQUEST_TIMEOUT"])
+            resp.raise_for_status()
+            chunks = chunk_text(extract_text_from_html(resp.text), CONFIG["CHUNK_SIZE"], CONFIG["CHUNK_OVERLAP"])
+            return [Document(page_content=c, metadata={"source": safe_url}) for c in chunks]
+    except (ValueError, requests.RequestException) as e:
+        st.error(f"Failed to fetch website: {e}")
         return None
 
+
 def setup_rag_pipeline(texts):
-    """Set up the Retrieval-Augmented Generation pipeline."""
-    with st.spinner('Setting up RAG pipeline...'):
-        # Initialize language model
-        llm = ChatOllama(
-            model=CONFIG['MODEL_NAME'],
-            temperature=CONFIG['TEMPERATURE']
-        )
+    import streamlit as st
+    from langchain.prompts import PromptTemplate
+    from langchain_community.chat_models import ChatOllama
+    from langchain_community.embeddings import OllamaEmbeddings
+    from langchain_community.vectorstores import FAISS
+    with st.spinner("Setting up RAG pipeline..."):
+        llm = ChatOllama(model=CONFIG["MODEL_NAME"], temperature=CONFIG["TEMPERATURE"])
+        vectorstore = FAISS.from_documents(texts, OllamaEmbeddings(model=CONFIG["MODEL_NAME"]))
+        prompt = PromptTemplate(template=PROMPT_TEMPLATE, input_variables=["context", "question"])
+        return (prompt | llm), vectorstore
 
-        # Create embeddings and vector store
-        embeddings = OllamaEmbeddings(model=CONFIG['MODEL_NAME'])
-        vectorstore = FAISS.from_documents(texts, embeddings)
 
-        # Define prompt template
-        prompt_template = """Context: {context}
-
-Question: {question}
-
-Answer concisely using only the provided context. If the context lacks relevant information, respond with: "I don't have enough information to answer that question."
-
-For general knowledge questions (e.g., "What is an electric vehicle?"), provide a direct answer."""
-
-        qa_prompt = PromptTemplate(
-            template=prompt_template,
-            input_variables=["context", "question"]
-        )
-
-        # Set up memory for conversation context
-        memory = ConversationBufferMemory(memory_key="chat_history", return_messages=True)
-
-        # Create QA chain
-        qa = RetrievalQA.from_chain_type(
-            llm=llm,
-            chain_type="stuff",
-            retriever=vectorstore.as_retriever(),
-            memory=memory,
-            chain_type_kwargs={"prompt": qa_prompt}
-        )
-
-        return qa, vectorstore
-
-def main():
-    """Main function to run the Streamlit application."""
+def main() -> None:
+    import streamlit as st
     initialize_session_state()
-    
     st.title("🤖 Website RAG Query System")
-    st.markdown("Analyze website content and ask questions using Retrieval-Augmented Generation.")
-
-    # Website URL input
     url = st.text_input("Enter website URL:", placeholder="https://example.com")
-    
-    # Process website button
-    if st.button("Process Website", disabled=not url):
-        texts = fetch_website_content(url)
-        if texts:
-            st.success(f"Processed {len(texts)} text chunks from the website.")
-            st.session_state.qa, st.session_state.vectorstore = setup_rag_pipeline(texts)
-            st.session_state.chat_history = []
-
-    # Query interface
+    if st.button("Process Website", disabled=not url) and (texts := fetch_website_content(url)):
+        st.success(f"Processed {len(texts)} text chunks from the website.")
+        st.session_state.qa, st.session_state.vectorstore = setup_rag_pipeline(texts)
+        st.session_state.chat_history = []
     if st.session_state.qa and st.session_state.vectorstore:
-        st.markdown("---")
-        st.subheader("Ask Questions About the Website")
-        
         query = st.text_input("Enter your question:", placeholder="What's on this website?")
-        
         if st.button("Ask", disabled=not query):
-            with st.spinner('Generating answer...'):
-                # Retrieve relevant documents
-                relevant_docs = st.session_state.vectorstore.similarity_search_with_score(query, k=3)
-                
-                # Show relevant chunks in expander
+            with st.spinner("Generating answer..."):
+                n_docs = len(getattr(st.session_state.vectorstore, "index_to_docstore_id", {}))
+                k = clamp_top_k(CONFIG["TOP_K"], n_docs or CONFIG["TOP_K"])
+                relevant = st.session_state.vectorstore.similarity_search_with_score(query, k=k)
                 with st.expander("Relevant Content Chunks"):
-                    for i, (doc, score) in enumerate(relevant_docs, 1):
+                    for i, (doc, score) in enumerate(relevant, 1):
                         st.markdown(f"**Chunk {i} (Score: {score:.4f})**")
                         st.write(doc.page_content)
-                        st.markdown("---")
-                
-                # Get and display answer
-                response = st.session_state.qa.invoke({"query": query})
-                st.session_state.chat_history.append({"question": query, "answer": response['result']})
-
-            # Display chat history
-            st.markdown("---")
-            st.subheader("Conversation History")
+                context = assemble_context(doc.page_content for doc, _ in relevant)
+                resp = st.session_state.qa.invoke({"context": context, "question": query})
+                st.session_state.chat_history.append({"question": query, "answer": getattr(resp, "content", str(resp))})
             for chat in st.session_state.chat_history:
-                st.markdown(f"**Q:** {chat['question']}")
-                st.markdown(f"**A:** {chat['answer']}")
-                st.markdown("---")
-
-    # Sidebar information
+                st.markdown(f"**Q:** {chat['question']}\n\n**A:** {chat['answer']}\n\n---")
     with st.sidebar:
-        st.subheader("About This Application")
-        st.markdown("""
-        This RAG system allows you to:
-        - Input a website URL
-        - Process its content
-        - Ask questions about the content
-
-        **Technologies Used:**
-        - Ollama (deepseek-r1) for language modeling
-        - FAISS for vector storage
-        - LangChain for RAG pipeline
-        - Streamlit for the web interface
-        """)
-        
         st.subheader("Configuration")
-        st.markdown(f"""
-        - **Model**: {CONFIG['MODEL_NAME']}
-        - **Temperature**: {CONFIG['TEMPERATURE']}
-        - **Chunk Size**: {CONFIG['CHUNK_SIZE']}
-        - **Chunk Overlap**: {CONFIG['CHUNK_OVERLAP']}
-        """)
+        st.markdown(f"- **Model**: {CONFIG['MODEL_NAME']}\n- **Temperature**: {CONFIG['TEMPERATURE']}\n- **Chunk Size**: {CONFIG['CHUNK_SIZE']}\n- **Chunk Overlap**: {CONFIG['CHUNK_OVERLAP']}")
+
 
 if __name__ == "__main__":
     main()
