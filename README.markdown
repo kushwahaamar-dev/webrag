@@ -73,6 +73,16 @@ Modify the `CONFIG` dictionary in `website_rag_query.py` to adjust:
 ## Contributing
 Contributions are welcome! Please open an issue to discuss proposed changes or submit a pull request.
 
+## Running the checks
+
+```bash
+pip install -r requirements-dev.txt
+PYTHONPATH=. python -m pytest tests
+python verify/invariants.py
+```
+
+`verify/invariants.py` uses the Z3 solver to check the core logic.
+
 ## License
 MIT License
 ```
