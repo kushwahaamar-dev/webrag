@@ -86,6 +86,7 @@ def server():
     state.base = state.per_item = state.rtt = 0.0
     state.calls, state.items, state.log, state.status_on_call = 0, 0, [], {}
     state.drop_on_call, state.dropped = None, False
+    state.hang_on_call = None
     yield state, f"http://127.0.0.1:{srv.server_port}"
     srv.shutdown()
 
@@ -142,3 +143,25 @@ def test_400_is_not_retried(server):
     with pytest.raises(ValueError):
         make_batched_embeddings("m", base_url=url).embed_documents(["a"])
     assert state.calls == 1
+
+
+def test_hung_server_fails_after_one_read_timeout_not_three(server, monkeypatch):
+    import time as _t
+
+    import website_rag_query as w
+
+    state, url = server
+    monkeypatch.setattr(w, "EMBED_TIMEOUT", (1, 0.5))
+    state.hang_on_call, state.hang_s = 1, 3
+    start = _t.perf_counter()
+    with pytest.raises(ValueError, match="did not answer"):
+        make_batched_embeddings("m", base_url=url).embed_documents(["a"])
+    assert _t.perf_counter() - start < 2.5
+    assert state.calls == 1
+
+
+def test_slow_but_healthy_batch_still_succeeds(server):
+    state, url = server
+    state.base = 5.0
+    out = make_batched_embeddings("m", base_url=url).embed_documents(["a", "b"])
+    assert len(out) == 2 and state.calls == 1

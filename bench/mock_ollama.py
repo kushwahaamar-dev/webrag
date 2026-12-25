@@ -13,7 +13,7 @@ def vec(text, normalize=False):
 class State:
     base = 0.04; per_item = 0.002; rtt = 0.0; normalize = False
     drop_on_call = None  # drop the Nth request (1-based) once
-    calls = 0; items = 0; log = []; status_on_call = {}; lock = threading.Lock(); dropped = False
+    calls = 0; items = 0; log = []; status_on_call = {}; hang_on_call = None; hang_s = 30; lock = threading.Lock(); dropped = False
 
 def make_server():
     S = State
@@ -33,6 +33,7 @@ def make_server():
             else:
                 inp = body["input"]; items = [inp] if isinstance(inp, str) else inp
             with S.lock: S.log.append((self.path, list(items)))
+            if S.hang_on_call == n: time.sleep(S.hang_s)
             code = S.status_on_call.get(n)
             if code:
                 data = b'{"error":"mock"}'

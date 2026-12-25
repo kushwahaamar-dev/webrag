@@ -139,6 +139,7 @@ class TransientEmbeddingError(Exception):
 
 
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+EMBED_TIMEOUT = (10, 300)  # (connect, read) seconds; a read timeout is not retried
 
 
 def make_batched_embeddings(model: str, **kwargs):
@@ -154,8 +155,10 @@ def make_batched_embeddings(model: str, **kwargs):
                     f"{self.base_url}/api/embed",
                     headers={"Content-Type": "application/json", **(self.headers or {})},
                     json={"model": self.model, "input": batch, **self._default_params},
-                    timeout=(10, 600),
+                    timeout=EMBED_TIMEOUT,
                 )
+            except requests.ReadTimeout as e:
+                raise ValueError(f"Embedding server did not answer within {EMBED_TIMEOUT[1]}s: {e}")
             except (requests.ConnectionError, requests.Timeout) as e:
                 raise TransientEmbeddingError(str(e)) from e
             except requests.RequestException as e:
