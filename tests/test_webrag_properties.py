@@ -1,7 +1,5 @@
 """Property-based (Hypothesis) and edge-case tests for website_rag_query.
 
-Git history note: `git log` for webrag contains 8 commits and 0 domain bug-fix commits
-(commit 07a801e only stripped accidental markdown code fences from website_rag_query.py).
 These tests cover core safety, termination, bounds, and RAG assembly properties.
 """
 from __future__ import annotations
@@ -23,10 +21,6 @@ from website_rag_query import (
     extract_text_from_html,
     validate_url,
 )
-
-# ---------------------------------------------------------------------------
-# 1. URL validation, normalization & SSRF / scheme checks
-# ---------------------------------------------------------------------------
 
 _DISALLOWED_SCHEMES = st.sampled_from(["ftp", "file", "javascript", "data", "gopher", "ssh", "ws", "wss", "mailto"])
 _SAFE_LABEL = st.from_regex(r"[a-z][a-z0-9-]{0,12}[a-z0-9]", fullmatch=True)
@@ -86,10 +80,6 @@ def test_url_rejects_malformed_or_whitespace_urls(bad: str) -> None:
         validate_url(bad)
 
 
-# ---------------------------------------------------------------------------
-# 2. HTML extraction & cleaning
-# ---------------------------------------------------------------------------
-
 @given(
     visible=st.from_regex(r"[A-Za-z0-9]{3,20}", fullmatch=True),
     secret=st.from_regex(r"SECRET_[A-Z0-9]{6,14}", fullmatch=True),
@@ -109,10 +99,6 @@ def test_html_extraction_normalizes_whitespace(raw: str) -> None:
     assert not re.search(r"\s{2,}", out)
     assert "\n" not in out and "\t" not in out
 
-
-# ---------------------------------------------------------------------------
-# 3. Text chunking bounds, overlap, coverage & termination
-# ---------------------------------------------------------------------------
 
 @settings(max_examples=150)
 @given(
@@ -153,10 +139,6 @@ def test_chunk_text_rejects_invalid_parameters(chunk_size: int, chunk_overlap: i
         with pytest.raises(ValueError):
             chunk_text("hello world", chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
-
-# ---------------------------------------------------------------------------
-# 4. Top-k clamping & RAG context assembly edge cases
-# ---------------------------------------------------------------------------
 
 @given(k=st.integers(min_value=-1000, max_value=1000), n=st.integers(min_value=0, max_value=1000))
 def test_clamp_top_k_bounds(k: int, n: int) -> None:
