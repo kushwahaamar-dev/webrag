@@ -19,6 +19,7 @@ from website_rag_query import (
     chunk_text,
     clamp_top_k,
     extract_text_from_html,
+    get_public,
     validate_url,
 )
 
@@ -178,3 +179,45 @@ def test_assemble_context_deduplication_and_budget(chunks: list[str], max_chars:
 def test_assemble_context_rejects_negative_budget() -> None:
     with pytest.raises(ValueError):
         assemble_context(["a"], max_chars=-1)
+
+
+class _Resp:
+    def __init__(self, status: int, location: str | None = None) -> None:
+        self.is_redirect = location is not None
+        self.headers = {"Location": location} if location else {}
+
+
+def _fake_dns(monkeypatch, table: dict[str, str]) -> None:
+    import website_rag_query as mod
+
+    def getaddrinfo(host, port):
+        return [(2, 1, 6, "", (table[host], 0))]
+
+    monkeypatch.setattr(mod.socket, "getaddrinfo", getaddrinfo)
+
+
+def test_get_public_rejects_redirect_to_private_ip(monkeypatch) -> None:
+    _fake_dns(monkeypatch, {"example.com": "93.184.216.34"})
+    calls = []
+
+    def get(url, **kw):
+        calls.append(url)
+        return _Resp(302, "http://169.254.169.254/latest")
+
+    with pytest.raises(ValueError):
+        get_public("https://example.com/", get)
+    assert calls == ["https://example.com/"]
+
+
+def test_get_public_rejects_host_resolving_to_private(monkeypatch) -> None:
+    _fake_dns(monkeypatch, {"evil.example.com": "10.0.0.5", "2130706433": "127.0.0.1"})
+    for url in ("https://evil.example.com/", "http://2130706433/"):
+        with pytest.raises(ValueError):
+            get_public(url, lambda u, **kw: pytest.fail("fetched"))
+
+
+def test_get_public_follows_public_redirect(monkeypatch) -> None:
+    _fake_dns(monkeypatch, {"a.example.com": "93.184.216.34", "b.example.com": "93.184.216.35"})
+    responses = iter([_Resp(301, "https://b.example.com/x"), _Resp(200)])
+    resp = get_public("https://a.example.com/", lambda u, **kw: next(responses))
+    assert not resp.is_redirect
