@@ -128,8 +128,8 @@ def fetch_website_content(url: str):
 
 def setup_rag_pipeline(texts):
     import streamlit as st
-    from langchain.prompts import PromptTemplate
-    from langchain_community.chat_models import ChatOllama
+    from langchain_core.prompts import PromptTemplate
+    from langchain_ollama import ChatOllama
     from langchain_community.embeddings import OllamaEmbeddings
     from langchain_community.vectorstores import FAISS
     with st.spinner("Setting up RAG pipeline..."):
