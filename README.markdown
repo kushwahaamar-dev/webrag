@@ -84,7 +84,7 @@ PYTHONPATH=. python -m pytest tests
 python verify/invariants.py
 ```
 
-`verify/invariants.py` uses the Z3 solver to check the core logic.
+`verify/invariants.py` uses the Z3 solver to check the chunking bounds and shows why unvalidated URL fetching is unsafe. URL, top-k and context-budget behaviour is covered by the tests.
 
 ## License
 MIT License

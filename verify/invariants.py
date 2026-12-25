@@ -7,15 +7,11 @@ implemented in website_rag_query.py.
 from __future__ import annotations
 
 import sys
-from z3 import And, Bool, If, Implies, Int, Not, Or, Solver, sat, unsat
+from z3 import And, Bool, If, Int, Not, Or, Solver, sat, unsat
 
 
 def _min(a, b):
     return If(a <= b, a, b)
-
-
-def _max(a, b):
-    return If(a >= b, a, b)
 
 
 def check_counterexample(name: str, solver: Solver) -> None:
@@ -83,66 +79,16 @@ def verify_url_allowlist_invariant() -> None:
     # Scheme enum: 0=http, 1=https, 2=file, 3=ftp, 4=javascript, 5=other
     scheme = Int("scheme")
     has_host = Bool("has_host")
-    has_ctrl_or_ws = Bool("has_ctrl_or_ws")
-    is_localhost = Bool("is_localhost")
-    is_local_tld = Bool("is_local_tld")
-    is_ip = Bool("is_ip")
-    is_global_ip = Bool("is_global_ip")
 
     # Counterexample: original unvalidated fetch accepts file:// or private IP
     s_ce = Solver()
     s_ce.add(scheme == 2, Not(has_host))  # file:///etc/passwd
     check_counterexample("Original unvalidated URL fetch accepts file:// without host", s_ce)
 
-    # Proof: validate_url acceptance predicate implies strict HTTP(S) + public host soundness
-    accepted = And(
-        Not(has_ctrl_or_ws),
-        Or(scheme == 0, scheme == 1),
-        has_host,
-        Not(is_localhost),
-        Not(is_local_tld),
-        Implies(is_ip, is_global_ip),
-    )
-    safe = And(
-        Or(scheme == 0, scheme == 1),
-        has_host,
-        Not(has_ctrl_or_ws),
-        Not(is_localhost),
-        Not(is_local_tld),
-        Not(And(is_ip, Not(is_global_ip))),
-    )
-    s = Solver()
-    s.add(scheme >= 0, scheme <= 5)
-    s.add(accepted, Not(safe))
-    prove_unsat("URL scheme & SSRF host allowlist soundness", s)
-
-
-def verify_top_k_invariant() -> None:
-    k, n = Int("k"), Int("n")
-    k_eff = _max(0, _min(k, n))
-
-    s = Solver()
-    s.add(n >= 0)
-    # Negate: (0 <= k_eff <= n) AND ((0 <= k <= n) => k_eff == k)
-    s.add(Or(k_eff < 0, k_eff > n, And(k >= 0, k <= n, k_eff != k)))
-    prove_unsat("Top-k retrieval bounds (0 <= k_eff <= N) and identity on in-range k", s)
-
-
-def verify_context_budget_invariant() -> None:
-    joined_len, max_chars = Int("joined_len"), Int("max_chars")
-    out_len = If(joined_len > max_chars, max_chars, joined_len)
-
-    s = Solver()
-    s.add(joined_len >= 0, max_chars >= 0)
-    s.add(Or(out_len < 0, out_len > max_chars, out_len > joined_len))
-    prove_unsat("Context assembly output length bound (0 <= out_len <= min(joined_len, max_chars))", s)
-
 
 def main() -> int:
     verify_chunking_invariants()
     verify_url_allowlist_invariant()
-    verify_top_k_invariant()
-    verify_context_budget_invariant()
     print("All Z3 formal invariants proved successfully.")
     return 0
 

@@ -6,9 +6,10 @@ import ipaddress
 import math
 import os
 import re
+import socket
 import time
 from typing import Callable, Iterable
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 CONFIG = {
     "CHUNK_SIZE": 300, "CHUNK_OVERLAP": 50, "MODEL_NAME": "deepseek-r1:latest",
@@ -19,6 +20,7 @@ _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _HTML_STRIP_RE = re.compile(
     r"<(script|style|noscript|template)\b[^>]*>.*?(?:</\1\s*>|$)|<!--.*?-->|<[^>]+>", re.I | re.S
 )
+_MAX_REDIRECTS = 5
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 PROMPT_TEMPLATE = (
     "Context: {context}\n\nQuestion: {question}\n\n"
@@ -55,6 +57,31 @@ def validate_url(url: str) -> str:
         auth = parsed.username if parsed.password is None else f"{parsed.username}:{parsed.password}"
         netloc = f"{auth}@{netloc}"
     return urlunparse((scheme, netloc, parsed.path, parsed.params, parsed.query, ""))
+
+
+def ensure_public_host(url: str) -> None:
+    """Resolve the URL's host and reject it if any address is not public."""
+    host = urlparse(url).hostname or ""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve host: {host!r}") from exc
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValueError(f"Host resolves to a non-public address: {host!r}")
+
+
+def get_public(url: str, get, **kwargs):
+    """GET a URL, re-validating every redirect hop and the addresses it resolves to."""
+    current = validate_url(url)
+    for _ in range(_MAX_REDIRECTS + 1):
+        ensure_public_host(current)
+        resp = get(current, allow_redirects=False, **kwargs)
+        location = resp.headers.get("Location")
+        if not resp.is_redirect or not location:
+            return resp
+        current = validate_url(urljoin(current, location))
+    raise ValueError("Too many redirects")
 
 
 def extract_text_from_html(html: str) -> str:
@@ -209,7 +236,7 @@ def fetch_website_content(url: str):
     try:
         safe_url = validate_url(url)
         with st.spinner("Fetching website content..."):
-            resp = requests.get(safe_url, headers={"User-Agent": CONFIG["USER_AGENT"]}, timeout=CONFIG["REQUEST_TIMEOUT"])
+            resp = get_public(safe_url, requests.get, headers={"User-Agent": CONFIG["USER_AGENT"]}, timeout=CONFIG["REQUEST_TIMEOUT"])
             resp.raise_for_status()
             chunks = chunk_text(extract_text_from_html(resp.text), CONFIG["CHUNK_SIZE"], CONFIG["CHUNK_OVERLAP"])
             return [Document(page_content=c, metadata={"source": safe_url}) for c in chunks]
@@ -253,8 +280,8 @@ def main() -> None:
                 context = assemble_context(doc.page_content for doc, _ in relevant)
                 resp = st.session_state.qa.invoke({"context": context, "question": query})
                 st.session_state.chat_history.append({"question": query, "answer": getattr(resp, "content", str(resp))})
-            for chat in st.session_state.chat_history:
-                st.markdown(f"**Q:** {chat['question']}\n\n**A:** {chat['answer']}\n\n---")
+        for chat in st.session_state.chat_history:
+            st.markdown(f"**Q:** {chat['question']}\n\n**A:** {chat['answer']}\n\n---")
     with st.sidebar:
         st.subheader("Configuration")
         st.markdown(f"- **Model**: {CONFIG['MODEL_NAME']}\n- **Temperature**: {CONFIG['TEMPERATURE']}\n- **Chunk Size**: {CONFIG['CHUNK_SIZE']}\n- **Chunk Overlap**: {CONFIG['CHUNK_OVERLAP']}")
