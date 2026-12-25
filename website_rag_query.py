@@ -4,7 +4,8 @@ from __future__ import annotations
 import html as html_lib
 import ipaddress
 import re
-from typing import Iterable
+import time
+from typing import Callable, Iterable
 from urllib.parse import urlparse, urlunparse
 
 CONFIG = {
@@ -105,6 +106,34 @@ def assemble_context(chunks: Iterable[str], max_chars: int | None = None, separa
     return joined[:max_chars] if max_chars is not None else joined
 
 
+def embed_in_batches(
+    embed_batch: Callable[[list[str]], list[list[float]]],
+    texts: list[str],
+    batch_size: int = 32,
+    retries: int = 3,
+    retry_on: tuple[type[BaseException], ...] = (ConnectionError, TimeoutError),
+    backoff: float = 0.5,
+) -> list[list[float]]:
+    """Embed texts in order, batch_size per request; a failed batch is retried on its own."""
+    if batch_size <= 0 or retries < 1:
+        raise ValueError("Require batch_size > 0 and retries >= 1")
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start:start + batch_size]
+        for attempt in range(retries):
+            try:
+                out = embed_batch(batch)
+                break
+            except retry_on:
+                if attempt == retries - 1:
+                    raise
+                time.sleep(backoff * 2 ** attempt)
+        if len(out) != len(batch):
+            raise ValueError(f"Embedding server returned {len(out)} vectors for {len(batch)} texts")
+        vectors.extend(out)
+    return vectors
+
+
 def initialize_session_state() -> None:
     import streamlit as st
     for key, val in (("qa", None), ("vectorstore", None), ("chat_history", [])):
@@ -130,11 +159,19 @@ def setup_rag_pipeline(texts):
     import streamlit as st
     from langchain.prompts import PromptTemplate
     from langchain_community.chat_models import ChatOllama
-    from langchain_community.embeddings import OllamaEmbeddings
     from langchain_community.vectorstores import FAISS
+    from langchain_ollama import OllamaEmbeddings
+    import httpx
+
+    class BatchedOllamaEmbeddings(OllamaEmbeddings):
+        def embed_documents(self, texts):
+            return embed_in_batches(
+                super().embed_documents, texts, retry_on=(httpx.TransportError, ConnectionError, TimeoutError)
+            )
+
     with st.spinner("Setting up RAG pipeline..."):
         llm = ChatOllama(model=CONFIG["MODEL_NAME"], temperature=CONFIG["TEMPERATURE"])
-        vectorstore = FAISS.from_documents(texts, OllamaEmbeddings(model=CONFIG["MODEL_NAME"]))
+        vectorstore = FAISS.from_documents(texts, BatchedOllamaEmbeddings(model=CONFIG["MODEL_NAME"]))
         prompt = PromptTemplate(template=PROMPT_TEMPLATE, input_variables=["context", "question"])
         return (prompt | llm), vectorstore
 
