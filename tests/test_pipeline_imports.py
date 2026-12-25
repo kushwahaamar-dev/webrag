@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import sys
 import types
 from pathlib import Path
@@ -54,3 +55,16 @@ def test_embed_read_timeout_is_configurable(monkeypatch):
     finally:
         monkeypatch.delenv("EMBED_READ_TIMEOUT_S")
         importlib.reload(w)
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "nan", "inf", "-inf", "1e999"])
+def test_embed_read_timeout_rejects_bad_values(monkeypatch, raw):
+    monkeypatch.setenv("EMBED_READ_TIMEOUT_S", raw)
+    with pytest.raises(ValueError, match=r"EMBED_READ_TIMEOUT_S.*" + re.escape(repr(raw))):
+        w.read_timeout_from_env()
+
+
+@pytest.mark.parametrize("raw, expected", [("", 300.0), ("  ", 300.0), ("900", 900.0), ("0.5", 0.5)])
+def test_embed_read_timeout_accepts_good_values(monkeypatch, raw, expected):
+    monkeypatch.setenv("EMBED_READ_TIMEOUT_S", raw)
+    assert w.read_timeout_from_env() == expected

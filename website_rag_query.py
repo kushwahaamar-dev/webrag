@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html as html_lib
 import ipaddress
+import math
 import os
 import re
 import time
@@ -140,9 +141,24 @@ class TransientEmbeddingError(Exception):
 
 
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def read_timeout_from_env(name: str = "EMBED_READ_TIMEOUT_S", default: float = 300.0) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite number of seconds above 0, got {raw!r}")
+    return value
+
+
 # (connect, read) seconds; a read timeout is not retried. Raise the read side with
 # EMBED_READ_TIMEOUT_S if a healthy batch takes longer than 300 s.
-EMBED_TIMEOUT = (10, float(os.environ.get("EMBED_READ_TIMEOUT_S", "300")))
+EMBED_TIMEOUT = (10, read_timeout_from_env())
 
 
 def make_batched_embeddings(model: str, **kwargs):
