@@ -13,7 +13,7 @@ def vec(text, normalize=False):
 class State:
     base = 0.04; per_item = 0.002; rtt = 0.0; normalize = False
     drop_on_call = None  # drop the Nth request (1-based) once
-    calls = 0; items = 0; lock = threading.Lock(); dropped = False
+    calls = 0; items = 0; log = []; status_on_call = {}; lock = threading.Lock(); dropped = False
 
 def make_server():
     S = State
@@ -32,6 +32,12 @@ def make_server():
                 items = [body["prompt"]]
             else:
                 inp = body["input"]; items = [inp] if isinstance(inp, str) else inp
+            with S.lock: S.log.append((self.path, list(items)))
+            code = S.status_on_call.get(n)
+            if code:
+                data = b'{"error":"mock"}'
+                self.send_response(code); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                return
             with S.lock: S.items += len(items)
             time.sleep(S.rtt + S.base + S.per_item * len(items))
             if self.path == "/api/embeddings":

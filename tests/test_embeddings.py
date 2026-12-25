@@ -70,3 +70,75 @@ def test_short_server_reply_is_an_error():
 def test_rejects_bad_params():
     with pytest.raises(ValueError):
         embed_in_batches(fake_embed, ["a"], batch_size=0)
+
+
+# Wire-level checks against the mock server (need langchain_community, requests)
+pytest.importorskip("langchain_community")
+pytest.importorskip("requests")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from mock_ollama import make_server  # noqa: E402
+from website_rag_query import make_batched_embeddings  # noqa: E402
+
+
+@pytest.fixture
+def server():
+    srv, state = make_server()
+    state.base = state.per_item = state.rtt = 0.0
+    state.calls, state.items, state.log, state.status_on_call = 0, 0, [], {}
+    state.drop_on_call, state.dropped = None, False
+    yield state, f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+def posted_texts(state, path):
+    return [t for p, texts in state.log if p == path for t in texts]
+
+
+def test_documents_and_queries_send_the_same_text_as_the_old_class(server):
+    from langchain_community.embeddings import OllamaEmbeddings
+
+    state, url = server
+    chunks = [f"chunk {i}" for i in range(70)]
+    old, new = OllamaEmbeddings(base_url=url, model="m"), make_batched_embeddings("m", base_url=url)
+
+    old.embed_documents(chunks)
+    old.embed_query("what?")
+    old_texts = posted_texts(state, "/api/embeddings")
+    assert len(state.log) == 71  # old path: one call per text
+
+    state.log.clear()
+    new_vecs = new.embed_documents(chunks)
+    new.embed_query("what?")
+    assert posted_texts(state, "/api/embed") == old_texts
+    assert old_texts[0] == "passage: chunk 0" and old_texts[-1] == "query: what?"
+    assert len(state.log) == 4  # 32 + 32 + 6 + 1 query
+    assert new_vecs == old.embed_documents(chunks)  # the mock returns the same vectors from both endpoints
+
+
+def test_retries_503_then_succeeds(server, monkeypatch):
+    import website_rag_query as w
+
+    state, url = server
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    state.status_on_call = {1: 503, 2: 429}
+    out = make_batched_embeddings("m", base_url=url).embed_documents(["a", "b"])
+    assert len(out) == 2 and state.calls == 3
+
+
+def test_persistent_500_gives_up_after_three_tries(server, monkeypatch):
+    import website_rag_query as w
+
+    state, url = server
+    monkeypatch.setattr(w.time, "sleep", lambda s: None)
+    state.status_on_call = {1: 500, 2: 500, 3: 500}
+    with pytest.raises(w.TransientEmbeddingError):
+        make_batched_embeddings("m", base_url=url).embed_documents(["a"])
+    assert state.calls == 3
+
+
+def test_400_is_not_retried(server):
+    state, url = server
+    state.status_on_call = {1: 400}
+    with pytest.raises(ValueError):
+        make_batched_embeddings("m", base_url=url).embed_documents(["a"])
+    assert state.calls == 1

@@ -18,22 +18,12 @@ from pathlib import Path
 warnings.filterwarnings("ignore")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import httpx
 from langchain_community.embeddings import OllamaEmbeddings as OldEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_ollama import OllamaEmbeddings
 from mock_ollama import make_server
 
-from website_rag_query import embed_in_batches
-
-
-class BatchedOllamaEmbeddings(OllamaEmbeddings):
-    def embed_documents(self, texts):
-        return embed_in_batches(
-            super().embed_documents, texts, backoff=0.05,
-            retry_on=(httpx.TransportError, ConnectionError, TimeoutError),
-        )
+from website_rag_query import make_batched_embeddings
 
 
 def docs(n: int) -> list[Document]:
@@ -73,7 +63,7 @@ def main() -> None:
         for n in args.chunks:
             row = {}
             for name, make in (("old", lambda: OldEmbeddings(base_url=url, model="m")),
-                               ("new", lambda: BatchedOllamaEmbeddings(base_url=url, model="m"))):
+                               ("new", lambda: make_batched_embeddings("m", base_url=url))):
                 runs = 1 if name == "old" and n > args.skip_old_above else args.runs
                 results = [index(make(), n, state) for _ in range(runs)]
                 row[name] = results

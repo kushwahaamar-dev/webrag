@@ -134,6 +134,47 @@ def embed_in_batches(
     return vectors
 
 
+class TransientEmbeddingError(Exception):
+    """Connection drop, timeout, or a retryable HTTP status from the embedding server."""
+
+
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def make_batched_embeddings(model: str, **kwargs):
+    """Same as langchain_community's OllamaEmbeddings (same "passage: "/"query: " prefixes),
+    but texts go to /api/embed in batches instead of one /api/embeddings call each."""
+    import requests
+    from langchain_community.embeddings import OllamaEmbeddings
+
+    class BatchedOllamaEmbeddings(OllamaEmbeddings):
+        def _post_batch(self, batch: list[str]) -> list[list[float]]:
+            try:
+                res = requests.post(
+                    f"{self.base_url}/api/embed",
+                    headers={"Content-Type": "application/json", **(self.headers or {})},
+                    json={"model": self.model, "input": batch, **self._default_params},
+                    timeout=(10, 600),
+                )
+            except (requests.ConnectionError, requests.Timeout) as e:
+                raise TransientEmbeddingError(str(e)) from e
+            except requests.RequestException as e:
+                raise ValueError(f"Error raised by inference endpoint: {e}")
+            if res.status_code in RETRYABLE_STATUS:
+                raise TransientEmbeddingError(f"HTTP {res.status_code}: {res.text}")
+            if res.status_code != 200:
+                raise ValueError(f"Error raised by inference API HTTP code: {res.status_code}, {res.text}")
+            try:
+                return res.json()["embeddings"]
+            except (ValueError, KeyError) as e:
+                raise ValueError(f"Error raised by inference API: {e}.\nResponse: {res.text}")
+
+        def _embed(self, input: list[str]) -> list[list[float]]:
+            return embed_in_batches(self._post_batch, list(input), retry_on=(TransientEmbeddingError,))
+
+    return BatchedOllamaEmbeddings(model=model, **kwargs)
+
+
 def initialize_session_state() -> None:
     import streamlit as st
     for key, val in (("qa", None), ("vectorstore", None), ("chat_history", [])):
@@ -160,18 +201,9 @@ def setup_rag_pipeline(texts):
     from langchain.prompts import PromptTemplate
     from langchain_community.chat_models import ChatOllama
     from langchain_community.vectorstores import FAISS
-    from langchain_ollama import OllamaEmbeddings
-    import httpx
-
-    class BatchedOllamaEmbeddings(OllamaEmbeddings):
-        def embed_documents(self, texts):
-            return embed_in_batches(
-                super().embed_documents, texts, retry_on=(httpx.TransportError, ConnectionError, TimeoutError)
-            )
-
     with st.spinner("Setting up RAG pipeline..."):
         llm = ChatOllama(model=CONFIG["MODEL_NAME"], temperature=CONFIG["TEMPERATURE"])
-        vectorstore = FAISS.from_documents(texts, BatchedOllamaEmbeddings(model=CONFIG["MODEL_NAME"]))
+        vectorstore = FAISS.from_documents(texts, make_batched_embeddings(CONFIG["MODEL_NAME"]))
         prompt = PromptTemplate(template=PROMPT_TEMPLATE, input_variables=["context", "question"])
         return (prompt | llm), vectorstore
 
