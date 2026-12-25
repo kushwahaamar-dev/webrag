@@ -1,3 +1,5 @@
 hypothesis
 pytest
 z3-solver
+langchain-community
+requests

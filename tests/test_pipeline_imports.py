@@ -35,10 +35,22 @@ def test_setup_rag_pipeline_builds_chain_and_index(monkeypatch):
     fake_st = types.ModuleType("streamlit")
     fake_st.spinner = lambda *_a, **_k: contextlib.nullcontext()
     monkeypatch.setitem(sys.modules, "streamlit", fake_st)
-    monkeypatch.setattr("langchain_community.embeddings.OllamaEmbeddings", lambda **_k: FakeEmbeddings())
+    monkeypatch.setattr(w, "make_batched_embeddings", lambda *_a, **_k: FakeEmbeddings())
 
     chain, store = w.setup_rag_pipeline([Document(page_content=t) for t in ("alpha", "beta beta", "gamma")])
 
     assert chain is not None
     assert len(store.index_to_docstore_id) == 3
     assert store.similarity_search("alpha", k=1)[0].page_content == "alpha"
+
+
+def test_embed_read_timeout_is_configurable(monkeypatch):
+    import importlib
+
+    assert w.EMBED_TIMEOUT == (10, 300)
+    monkeypatch.setenv("EMBED_READ_TIMEOUT_S", "900")
+    try:
+        assert importlib.reload(w).EMBED_TIMEOUT == (10, 900.0)
+    finally:
+        monkeypatch.delenv("EMBED_READ_TIMEOUT_S")
+        importlib.reload(w)

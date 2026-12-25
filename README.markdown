@@ -65,6 +65,9 @@ Modify the `CONFIG` dictionary in `website_rag_query.py` to adjust:
 - `TEMPERATURE`: Model response creativity (default: 0.4)
 - `USER_AGENT`: HTTP request user agent
 
+Environment variable:
+- `EMBED_READ_TIMEOUT_S`: seconds to wait for Ollama to answer one embedding batch (default: 300). Raise it if a large page on a slow machine fails with "Embedding server did not answer".
+
 ## Notes
 - Ensure the Ollama server is running before starting the application
 - The system requires an active internet connection to fetch website content
